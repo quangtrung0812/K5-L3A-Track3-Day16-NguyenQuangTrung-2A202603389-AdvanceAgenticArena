@@ -70,7 +70,38 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+_SPLIT_SEPARATORS = (
+    " và ",
+    "; ",
+    ", nhưng ",
+    " nhưng ",
+    ", còn ",
+    " còn ",
+    ", trong khi ",
+    " trong khi ",
+    ", tuy nhiên ",
+    " — ",
+)
+_ABSTAIN_ANSWER = (
+    "Không đủ căn cứ từ các tài liệu đã truy xuất để đưa ra câu trả lời xác thực."
+)
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _doc_supports(doc_lines: tuple[str, ...], norm_claim: str) -> bool:
+    if len(norm_claim) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_claim in line for line in doc_lines)
 
 
 class Critic(Middleware):
@@ -79,16 +110,124 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return {}
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        if not claims:
+            report["abstain"] = True
+            report["citations"] = []
+            if not isinstance(report.get("answer"), str) or not report["answer"].strip():
+                report["answer"] = _ABSTAIN_ANSWER
+            return report
+
+        raw_observed = ctx.observed_text if isinstance(ctx.observed_text, str) else ""
+        unescaped_obs = raw_observed.replace("\\n", "\n").replace('\\"', '"')
+        obs_lines = [ln for ln in (_norm(raw) for raw in unescaped_obs.splitlines()) if ln]
+
+        corpus_docs = (
+            list(getattr(ctx.corpus, "docs", None) or [])
+            if ctx.corpus is not None
+            else []
+        )
+        doc_norm_lines = {
+            doc.doc_id: tuple(ln for ln in (_norm(r) for r in doc.body.splitlines()) if ln)
+            for doc in corpus_docs
+        }
+        full_docs = [doc for doc in corpus_docs if doc.body in raw_observed]
+        seen_docs = [doc for doc in corpus_docs if doc.doc_id in raw_observed]
+
+        def is_grounded(norm_text: str) -> bool:
+            if not norm_text:
+                return False
+            if corpus_docs and len(norm_text) < _MIN_SUPPORT_CHARS:
+                return False
+            if not any(norm_text in line for line in obs_lines):
+                return False
+            if not corpus_docs:
+                return True
+            return any(
+                _doc_supports(doc_norm_lines[doc.doc_id], norm_text)
+                for doc in corpus_docs
+            )
+
+        def candidate_doc_ids(norm_part: str) -> list[str]:
+            if not is_grounded(norm_part):
+                return []
+            hits = [
+                doc.doc_id
+                for doc in full_docs
+                if _doc_supports(doc_norm_lines[doc.doc_id], norm_part)
+            ]
+            if hits:
+                return hits
+            return [
+                doc.doc_id
+                for doc in seen_docs
+                if _doc_supports(doc_norm_lines[doc.doc_id], norm_part)
+            ]
+
+        def try_split_contradiction(text: str) -> list[dict] | None:
+            if not corpus_docs:
+                return None
+            for sep in _SPLIT_SEPARATORS:
+                start = 0
+                while True:
+                    pos = text.find(sep, start)
+                    if pos == -1:
+                        break
+                    start = pos + 1
+                    left = text[:pos].strip()
+                    right = text[pos + len(sep) :].strip()
+                    if not left or not right:
+                        continue
+                    left_ids = candidate_doc_ids(_norm(left))
+                    if not left_ids:
+                        continue
+                    right_ids = candidate_doc_ids(_norm(right))
+                    if not right_ids:
+                        continue
+                    for dl in left_ids:
+                        for dr in right_ids:
+                            if dl != dr:
+                                return [
+                                    {"text": left, "doc_id": dl},
+                                    {"text": right, "doc_id": dr},
+                                ]
+            return None
+
+        kept: list[dict] = []
+        found_contradiction = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if is_grounded(_norm(text)):
+                kept.append(claim)
+                continue
+            split_pair = try_split_contradiction(text)
+            if split_pair is not None:
+                kept.extend(split_pair)
+                found_contradiction = True
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = _ABSTAIN_ANSWER
+            return report
+
+        if found_contradiction:
+            report["abstain"] = True
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {
+                c["doc_id"].strip()
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"].strip()
+            }
+        )
+        return report
