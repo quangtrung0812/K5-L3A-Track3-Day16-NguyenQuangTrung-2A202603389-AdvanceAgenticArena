@@ -59,7 +59,23 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _doc_supports(doc_lines: tuple[str, ...], norm_claim: str) -> bool:
+    if len(norm_claim) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_claim in line for line in doc_lines)
 
 
 class CitationChecker(Middleware):
@@ -68,16 +84,70 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return {}
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        raw_observed = ctx.observed_text if isinstance(ctx.observed_text, str) else ""
+        obs_lines = [ln for ln in (_norm(raw) for raw in raw_observed.splitlines()) if ln]
+        corpus_docs = list(getattr(ctx.corpus, "docs", None) or [])
+        doc_norm_lines = {
+            doc.doc_id: tuple(ln for ln in (_norm(r) for r in doc.body.splitlines()) if ln)
+            for doc in corpus_docs
+        }
+        observed_docs = [
+            doc for doc in corpus_docs if doc.body and doc.body in raw_observed
+        ]
+        observed_ids = {doc.doc_id for doc in observed_docs}
+
+        updated: list = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                updated.append(claim)
+                continue
+
+            norm_text = _norm(text)
+            raw_doc_id = claim.get("doc_id")
+            cited_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) else ""
+            cited_doc = ctx.corpus.get(cited_id) if cited_id else None
+
+            if (
+                cited_doc is not None
+                and cited_doc.doc_id in observed_ids
+                and _doc_supports(doc_norm_lines[cited_doc.doc_id], norm_text)
+            ):
+                updated.append(claim)
+                continue
+
+            if any(norm_text in line for line in obs_lines):
+                source = next(
+                    (
+                        doc
+                        for doc in observed_docs
+                        if _doc_supports(doc_norm_lines[doc.doc_id], norm_text)
+                    ),
+                    None,
+                )
+                if source is not None:
+                    updated.append({**claim, "doc_id": source.doc_id})
+                    continue
+
+            updated.append(claim)
+
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                c["doc_id"].strip()
+                for c in updated
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"].strip()
+            }
+        )
+        return report
